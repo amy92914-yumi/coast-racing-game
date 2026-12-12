@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>海岸公路賽車</title>
+<!-- 固定版本的外部工具：PeerJS（電腦與手機配對）、qrcode-generator（產生 QR Code） -->
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k" crossorigin="anonymous"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+         gap: 10px; padding: 10px; background: #0b1630; color: #e8f6f4;
+         font-family: "Microsoft JhengHei", "Noto Sans TC", sans-serif; }
+  .badge { background: #ff9f45; color: #0b1630; font-weight: 700; padding: 4px 14px; border-radius: 99px; }
+  canvas { height: min(720px, calc(100vh - 195px)); aspect-ratio: 2 / 3; max-width: 100%;
+           border: 3px solid #14b8a6; border-radius: 12px; }
+  .bar { display: flex; gap: 10px; }
+  button { font: inherit; font-weight: 700; padding: 8px 22px; border: 0; border-radius: 8px;
+           background: #14b8a6; color: #06231f; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  p { font-size: 14px; opacity: .8; }
+  [hidden] { display: none !important; }
+  #game-view, #controller-view { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 100%; }
+  .layout { display: flex; gap: 16px; align-items: flex-start; justify-content: center; flex-wrap: wrap; }
+  .modes button { background: #16294d; color: #e8f6f4; border: 2px solid #14b8a6; }
+  .modes button[aria-pressed="true"] { background: #ff9f45; border-color: #ff9f45; color: #0b1630; }
+  #pair { width: 280px; background: #16294d; border-radius: 12px; padding: 14px; display: flex;
+          flex-direction: column; gap: 8px; font-size: 14px; }
+  #pair img { width: 100%; background: #fff; border-radius: 8px; image-rendering: pixelated; }
+  #pair a { color: #2ee6d0; word-break: break-all; }
+  .status { font-weight: 700; color: #ffd166; }
+  pre { background: #050b18; border-radius: 8px; padding: 8px; font-size: 12px; line-height: 1.5;
+        white-space: pre-wrap; width: 100%; }
+  #controller-view { max-width: 800px; }
+  #controller-view button { font-size: 18px; padding: 12px 18px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; align-items: center; }
+  meter, .gauge { width: 100%; height: 26px; }
+  .gauge { position: relative; background: #16294d; border-radius: 13px; }
+  .gauge i { position: absolute; top: 2px; width: 22px; height: 22px; border-radius: 11px; background: #ff9f45;
+             left: calc(50% - 11px); }
+</style>
+</head>
+<body>
+<div id="game-view">
+  <div class="row modes">
+    <button id="mode-keyboard" aria-pressed="true">鍵盤測試模式</button>
+    <button id="mode-phone" aria-pressed="false">手機遙控模式</button>
+  </div>
+  <div class="badge" id="badge">⌨ 鍵盤測試模式</div>
+  <div class="layout">
+    <canvas id="game" width="480" height="720" aria-label="賽車遊戲畫面"></canvas>
+    <aside id="pair" hidden>
+      <div class="status" id="pc-status">準備配對中…</div>
+      <img id="qr" alt="用手機掃描的 QR Code" hidden>
+      <a id="link" target="_blank" rel="noopener"></a>
+      <pre id="pc-diag"></pre>
+    </aside>
+  </div>
+  <div class="bar">
+    <button id="start">開始</button>
+    <button id="pause" disabled>暫停</button>
+    <button id="restart" disabled>重玩</button>
+  </div>
+  <p id="help">← → 或 A／D 移動　｜　空白鍵或 P 暫停／繼續　｜　Enter 開始／重玩</p>
+</div>
+
+<div id="controller-view" hidden>
+  <div class="status" id="ph-status">正在連線到電腦…</div>
+  <div class="badge" id="ph-hint">請把手機橫著拿，像握方向盤</div>
+  <div class="row">
+    <button id="enable">① 啟用體感</button>
+    <button id="calibrate" disabled>② 校準中立（握正後按）</button>
+    <button id="invert" aria-pressed="false">左右反向：關</button>
+    <button id="reconnect" hidden>重新連線</button>
+  </div>
+  <div class="gauge"><i id="dot"></i></div>
+  <pre id="ph-diag"></pre>
+</div>
+
+<script>
+'use strict';
+
+// ===== 操作輸入：遊戲只讀 input.steer（-1 最左，0 直行，1 最右）=====
+// 鍵盤與手機都只透過 input.set() 寫入 input.steer。
+const params = new URLSearchParams(location.search);
+const isController = params.get('role') === 'controller';
+let mode = 'keyboard';                   // keyboard / phone
+
+const input = {
+  steer: 0,
+  set(value) { this.steer = Math.max(-1, Math.min(1, Number(value) || 0)); }
+};
+
+// ----- 鍵盤 -----
+const held = new Set();
+const LEFT = ['ArrowLeft', 'KeyA'];
+const RIGHT = ['ArrowRight', 'KeyD'];
+function updateKeyboardSteer() {
+  if (mode !== 'keyboard') return;
+  const left = LEFT.some(k => held.has(k));
+  const right = RIGHT.some(k => held.has(k));
+  input.set((right ? 1 : 0) - (left ? 1 : 0));
+}
+function releaseKeys() { held.clear(); input.set(0); }
+
+addEventListener('keydown', e => {
+  if (isController) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (LEFT.includes(e.code) || RIGHT.includes(e.code)) {
+    e.preventDefault();
+    held.add(e.code);
+    updateKeyboardSteer();
+  } else if (e.code === 'Space' || e.code === 'KeyP') {
+    e.preventDefault();
+    if (!e.repeat) togglePause();
+  } else if (e.code === 'Enter') {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (state === 'ready' || state === 'over') startGame();
+    else if (state === 'paused') togglePause();
+  }
+});
+addEventListener('keyup', e => { if (held.delete(e.code)) updateKeyboardSteer(); });
+
+// ===== 遊戲設定 =====
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const ROAD_X = 80, ROAD_W = 320, LANES = 3, LANE_W = ROAD_W / LANES;
+const CAR_W = 52, CAR_H = 90;
+const STEER_SPEED = 320;                 // 左右移動速度（像素／秒）
+const START_SPEED = 260, MAX_SPEED = 560, ACCEL = 6;
+
+let state = 'ready';                     // ready / playing / paused / over
+let player, obstacles, speed, travelled, nextRowIn, best = 0;
+
+function reset() {
+  player = { x: W / 2 - CAR_W / 2, y: H - CAR_H - 30 };
+  obstacles = [];
+  speed = START_SPEED;
+  travelled = 0;
+  nextRowIn = 200;
+}
+
+let pauseReason = '';
+
+function startGame() {
+  if (mode === 'phone' && !phoneReady()) {
+    link.notice = '還不能開始：請先讓手機連線、啟用體感並校準';
+    return;
+  }
+  reset();
+  releaseKeys();
+  pauseReason = '';
+  setState('playing');
+}
+
+function togglePause() {
+  if (state === 'playing') setState('paused');
+  else if (state === 'paused') {
+    if (mode === 'phone' && !phoneReady()) return;
+    pauseReason = '';
+    setState('playing');
+  }
+}
+
+function setState(next) {
+  state = next;
+  if (next !== 'playing') releaseKeys();
+  const startBtn = document.getElementById('start');
+  const pauseBtn = document.getElementById('pause');
+  startBtn.disabled = !(next === 'ready' || next === 'over');
+  pauseBtn.disabled = !(next === 'playing' || next === 'paused');
+  pauseBtn.textContent = next === 'paused' ? '繼續' : '暫停';
+  document.getElementById('restart').disabled = next === 'ready';
+}
+
+for (const [id, action] of [['start', startGame], ['pause', togglePause], ['restart', startGame]]) {
+  const button = document.getElementById(id);
+  button.addEventListener('click', () => { button.blur(); action(); });
+}
+
+// 切到別的分頁或視窗：自動暫停，回來後要自己按「繼續」
+function autoPause() {
+  releaseKeys();
+  if (state === 'playing') setState('paused');
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) autoPause(); });
+addEventListener('blur', autoPause);
+
+// ===== 更新 =====
+// 一次放一排車，最多佔兩個車道，所以永遠至少有一條路可以過
+function spawnRow() {
+  const lanes = [0, 1, 2].sort(() => Math.random() - 0.5);
+  const count = travelled > 4000 && Math.random() < 0.35 ? 2 : 1;
+  const colors = ['#ff9f45', '#f4715c', '#ffd166', '#8ecae6'];
+  for (const lane of lanes.slice(0, count)) {
+    obstacles.push({
+      x: ROAD_X + lane * LANE_W + (LANE_W - CAR_W) / 2,
+      y: -CAR_H,
+      color: colors[Math.floor(Math.random() * colors.length)]
+    });
+  }
+}
+
+function hit(a, b) {
+  const m = 5;                           // 邊緣稍微寬容，避免「明明沒碰到」
+  return a.x + m < b.x + CAR_W - m && a.x + CAR_W - m > b.x + m &&
+         a.y + m < b.y + CAR_H - m && a.y + CAR_H - m > b.y + m;
+}
+
+function update(dt) {
+  speed = Math.min(MAX_SPEED, speed + ACCEL * dt);
+  const move = speed * dt;
+  travelled += move;
+
+  player.x += input.steer * STEER_SPEED * dt;
+  player.x = Math.max(ROAD_X + 4, Math.min(ROAD_X + ROAD_W - CAR_W - 4, player.x));
+
+  nextRowIn -= move;
+  if (nextRowIn <= 0) {
+    spawnRow();
+    nextRowIn = CAR_H + speed * (0.9 + Math.random() * 0.5);   // 車速越快，間距越大
+  }
+
+  for (const o of obstacles) o.y += move;
+  obstacles = obstacles.filter(o => o.y < H);
+
+  if (obstacles.some(o => hit(player, o))) {
+    best = Math.max(best, meters());
+    setState('over');
+  }
+}
+
+const meters = () => Math.floor(travelled / 10);
+
+// ===== 繪圖 =====
+function box(x, y, w, h, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  ctx.fill();
+}
+
+function drawCar(x, y, color, isPlayer) {
+  for (const wx of [x - 4, x + CAR_W - 7]) {          // 四個輪子
+    box(wx, y + 12, 11, 22, 4, '#050b18');
+    box(wx, y + CAR_H - 32, 11, 22, 4, '#050b18');
+  }
+  box(x, y, CAR_W, CAR_H, 16, color);
+  const front = isPlayer ? y + 24 : y + CAR_H - 44;   // 對向來車車頭朝下
+  box(x + 8, front, CAR_W - 16, 20, 6, '#12294f');    // 擋風玻璃
+  box(x + 10, front + (isPlayer ? 26 : -22), CAR_W - 20, 16, 5, 'rgba(255,255,255,.3)');
+  if (isPlayer) {
+    box(x + CAR_W / 2 - 4, y + 3, 8, 18, 3, '#ff9f45');
+    box(x + CAR_W / 2 - 4, y + CAR_H - 20, 8, 17, 3, '#ff9f45');
+    box(x - 2, y + CAR_H - 8, CAR_W + 4, 8, 3, '#ff9f45');    // 尾翼
+  }
+  const lampY = isPlayer ? y + 3 : y + CAR_H - 9;
+  box(x + 7, lampY, 10, 6, 3, '#fff3c4');
+  box(x + CAR_W - 17, lampY, 10, 6, 3, '#fff3c4');
+}
+
+function drawRoad() {
+  ctx.fillStyle = '#0e7c74';                          // 路外：青綠色
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#14b8a6';
+  for (let y = (travelled % 120) - 120; y < H; y += 120) {
+    box(22, y, 34, 34, 17, '#14b8a6');
+    box(W - 56, y + 60, 34, 34, 17, '#14b8a6');
+  }
+  ctx.fillStyle = '#16294d';                          // 公路：深藍色
+  ctx.fillRect(ROAD_X, 0, ROAD_W, H);
+  for (let y = (travelled % 80) - 80; y < H; y += 40) {       // 路緣
+    const color = Math.round((y - travelled % 80) / 40) % 2 ? '#ff9f45' : '#fdf1de';
+    ctx.fillStyle = color;
+    ctx.fillRect(ROAD_X - 10, y, 10, 40);
+    ctx.fillRect(ROAD_X + ROAD_W, y, 10, 40);
+  }
+  ctx.fillStyle = '#e8f6f4';                          // 車道線
+  for (let i = 1; i < LANES; i++)
+    for (let y = (travelled % 80) - 80; y < H; y += 80)
+      ctx.fillRect(ROAD_X + i * LANE_W - 3, y, 6, 42);
+}
+
+function text(value, y, size, color = '#fff') {
+  ctx.font = `700 ${size}px "Microsoft JhengHei", sans-serif`;
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.fillText(value, W / 2, y);
+}
+
+function draw() {
+  drawRoad();
+  for (const o of obstacles) drawCar(o.x, o.y, o.color, false);
+  drawCar(player.x, player.y, '#2ee6d0', true);
+
+  box(14, 12, 170, 40, 10, 'rgba(11,22,48,.85)');
+  ctx.font = '700 20px "Microsoft JhengHei", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText(`里程 ${meters()} m`, 28, 39);
+
+  if (state === 'playing') return;
+  ctx.fillStyle = 'rgba(11,22,48,.75)';
+  ctx.fillRect(0, 0, W, H);
+  if (state === 'ready') {
+    text('海岸公路賽車', 300, 44, '#2ee6d0');
+    text('按「開始」或 Enter 出發', 355, 22);
+  } else if (state === 'paused') {
+    text('已暫停', 310, 44, '#ffd166');
+    text('按「繼續」、空白鍵或 P', 365, 22);
+    if (pauseReason) text(pauseReason, 410, 18, '#ff9f45');
+  } else {
+    text('撞車了！', 270, 44, '#ff9f45');
+    text(`本次里程 ${meters()} m`, 335, 32);
+    text(`本次開啟最佳 ${best} m`, 378, 20, '#b8d8d4');
+    text('按「重玩」或 Enter 再來一次', 430, 20);
+  }
+}
+
+// ===== 手機遙控：電腦端 =====
+const TIMEOUT = 500;                     // 超過這麼久沒有新控制就回正並暫停
+const $ = id => document.getElementById(id);
+const link = {
+  peer: null, conn: null, lastSeq: -1, lastRx: -Infinity, received: 0, dropped: 0,
+  phone: '尚未連線', notice: ''
+};
+
+const phoneReady = () => !!link.conn && link.conn.open && performance.now() - link.lastRx <= TIMEOUT;
+
+function loseControl(reason) {
+  link.lastRx = -Infinity;
+  if (mode !== 'phone') return;
+  input.set(0);
+  if (state === 'playing') { pauseReason = reason; setState('paused'); }
+}
+
+// 收到手機資料。逾時一律用「電腦自己收到的時間」判斷，不看手機的 t
+function onData(conn, data) {
+  if (conn !== link.conn || !data || typeof data !== 'object') return;
+  if (data.type === 'status') {
+    link.phone = String(data.text).slice(0, 80);
+    if (!data.ok) loseControl(link.phone);
+    return;
+  }
+  if (data.type !== 'control') return;
+  if (!Number.isInteger(data.seq) || !Number.isFinite(data.t) || !Number.isFinite(data.steer) ||
+      Math.abs(data.steer) > 1 || data.seq <= link.lastSeq) { link.dropped++; return; }
+  link.lastSeq = data.seq;
+  link.lastRx = performance.now();
+  link.received++;
+  link.phone = '遙控中';
+  link.notice = '';
+  if (mode === 'phone') input.set(data.steer);
+}
+
+function startHost() {
+  if (link.peer) return;
+  if (typeof Peer === 'undefined' || typeof qrcode === 'undefined') {
+    link.notice = '外部工具載入失敗，請檢查網路後重新整理（鍵盤模式仍可玩）';
+    return;
+  }
+  link.notice = '正在向配對服務報到…';
+  const peer = link.peer = new Peer();
+  peer.on('open', id => {
+    const url = `${location.origin}${location.pathname}?role=controller&room=${encodeURIComponent(id)}`;
+    const usable = location.protocol === 'https:';
+    link.notice = usable ? '' : '目前不是 HTTPS 網址，手機打不開。請先發布到 GitHub Pages';
+    $('link').href = $('link').textContent = url;
+    const code = qrcode(0, 'M');
+    code.addData(url);
+    code.make();
+    $('qr').src = code.createDataURL(6, 16);
+    $('qr').hidden = false;
+  });
+  peer.on('connection', conn => {
+    conn.on('open', () => {
+      if (link.conn && link.conn !== conn) link.conn.close();   // 以最新連上的手機為準
+      link.conn = conn;
+      link.lastSeq = -1;
+      link.phone = '手機已連線，等待校準';
+      loseControl('手機重新連線，請校準後按繼續');
+    });
+    const gone = () => {
+      if (link.conn !== conn) return;
+      link.conn = null;
+      link.phone = '手機已斷線';
+      loseControl('手機斷線了');
+    };
+    conn.on('data', data => onData(conn, data));
+    conn.on('close', gone);
+    conn.on('error', gone);
+    conn.on('iceStateChanged', s => { if (s === 'disconnected' || s === 'failed') loseControl('手機連線不穩'); });
+  });
+  peer.on('disconnected', () => { if (!peer.destroyed) setTimeout(() => peer.reconnect(), 1000); });
+  peer.on('error', err => {
+    link.notice = `配對服務錯誤：${err.type}`;
+    if (peer.destroyed) link.peer = null;       // 再按一次「手機遙控模式」可重試
+  });
+}
+
+function setMode(next) {
+  if (state === 'playing') setState('paused');
+  mode = next;
+  releaseKeys();
+  pauseReason = '';
+  $('mode-keyboard').setAttribute('aria-pressed', next === 'keyboard');
+  $('mode-phone').setAttribute('aria-pressed', next === 'phone');
+  $('badge').textContent = next === 'keyboard' ? '⌨ 鍵盤測試模式' : '📱 手機遙控模式';
+  $('help').textContent = next === 'keyboard'
+    ? '← → 或 A／D 移動　｜　空白鍵或 P 暫停／繼續　｜　Enter 開始／重玩'
+    : '手機像方向盤左右轉　｜　開始／暫停／重玩在電腦上按';
+  $('pair').hidden = next !== 'phone';
+  if (next === 'phone') startHost();
+}
+
+function watchPhone(now) {
+  if (mode !== 'phone') return;
+  if (!phoneReady()) {
+    input.set(0);
+    if (state === 'playing') { pauseReason = '超過 0.5 秒沒收到手機訊號'; setState('paused'); }
+  }
+  const age = Number.isFinite(link.lastRx) ? `${Math.round(now - link.lastRx)} ms 前` : '無';
+  $('pc-status').textContent = link.notice || link.phone;
+  $('pc-diag').textContent =
+    `steer：${input.steer.toFixed(2)}\n最新序號 seq：${link.lastSeq}\n最後收到：${age}\n` +
+    `有效 ${link.received} 筆／丟棄 ${link.dropped} 筆`;
+}
+
+// ===== 主迴圈：用時間差更新，螢幕快慢不影響車速 =====
+let last = null;
+function loop(now) {
+  const dt = last === null ? 0 : Math.min((now - last) / 1000, 0.05);
+  last = now;
+  watchPhone(performance.now());
+  if (state === 'playing') update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ===== 手機控制器 =====
+const DEAD = 3, FULL = 25, STALE = 500, RAD = Math.PI / 180;
+
+// 把感測器的 beta、gamma 換算成「方向盤轉了幾度」（螢幕平面內的角度）。手機太平放時回傳 null
+function wheelAngle(beta, gamma) {
+  const x = -Math.cos(beta * RAD) * Math.sin(gamma * RAD);
+  const y = Math.sin(beta * RAD);
+  return Math.hypot(x, y) < 0.35 ? null : Math.atan2(x, y) / RAD;
+}
+const wrap = deg => ((deg + 540) % 360) - 180;
+// 順時針（向右轉）為正：3° 內視為直行，25° 打到底
+function toSteer(relative) {
+  const amount = Math.min(1, Math.max(0, Math.abs(relative) - DEAD) / (FULL - DEAD));
+  return Math.sign(relative) * amount;
+}
+
+function startController() {
+  $('game-view').hidden = true;
+  $('controller-view').hidden = false;
+  document.title = '賽車手機遙控器';
+
+  const room = params.get('room');
+  const s = {
+    peer: null, conn: null, listening: false, asking: false, raw: null, angle: null, at: -Infinity,
+    neutral: null, invert: false, steer: 0, fresh: false, seq: 0, sent: 0, events: 0, rate: 0,
+    problem: '', conState: '正在連線到電腦…', enabledAt: 0, wake: null
+  };
+  const landscape = () => matchMedia('(orientation: landscape)').matches;
+  const sensorLive = () => performance.now() - s.at <= STALE;
+
+  function send(message) { if (s.conn && s.conn.open) s.conn.send(message); }
+  function report(ok, text) { send({ type: 'status', ok, text }); }
+
+  // 中立點作廢：停止送控制，要重新校準
+  function invalidate(reason) {
+    s.neutral = null;
+    s.steer = 0;
+    s.fresh = false;
+    report(false, reason);
+  }
+
+  function connect() {
+    if (typeof Peer === 'undefined') { s.conState = '外部工具載入失敗，請檢查網路後重新整理'; return; }
+    if (!room) { s.conState = '網址缺少配對碼，請重新掃描電腦上的 QR Code'; return; }
+    if (s.peer) s.peer.destroy();
+    s.conn = null;
+    s.conState = '正在連線到電腦…';
+    $('reconnect').hidden = true;
+    const peer = s.peer = new Peer();
+    const failed = reason => {
+      if (peer !== s.peer) return;
+      s.conState = reason;
+      s.neutral = null;
+      $('reconnect').hidden = false;
+    };
+    peer.on('open', () => {
+      const conn = peer.connect(room, { reliable: false, serialization: 'json' });
+      conn.on('open', () => { s.conn = conn; s.seq = 0; s.neutral = null; s.conState = '✅ 已連上電腦'; });
+      conn.on('close', () => failed('與電腦的連線中斷'));
+      conn.on('error', () => failed('連線發生錯誤'));
+    });
+    peer.on('error', err => failed(err.type === 'peer-unavailable'
+      ? '找不到電腦端，請確認電腦頁面開著，重新掃描 QR Code'
+      : `連線失敗：${err.type}`));
+    setTimeout(() => { if (peer === s.peer && !s.conn) failed('連不上電腦（可能是網路擋住了），可換 Wi-Fi 再試'); }, 10000);
+  }
+
+  function onOrientation(e) {
+    if (e.beta === null || e.gamma === null) {
+      s.problem = '這支手機或瀏覽器沒有提供傾斜角度資料';
+      return;
+    }
+    const now = performance.now();
+    const dt = Math.min((now - s.at) / 1000, 0.2);
+    s.at = now;
+    s.events++;
+    s.raw = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
+    s.angle = wheelAngle(e.beta, e.gamma);
+    if (s.angle === null) { s.problem = '手機太平了，請立起來面向自己'; s.fresh = false; return; }
+    s.problem = '';
+    if (s.neutral === null || !landscape()) return;
+    const relative = wrap(s.neutral - s.angle) * (s.invert ? -1 : 1);
+    s.steer += (toSteer(relative) - s.steer) * (1 - Math.exp(-dt / 0.06));   // 少量平滑
+    s.fresh = true;
+  }
+
+  async function enable() {
+    if (!window.isSecureContext) { s.problem = '必須用 HTTPS 網址開啟，才能讀取感測器'; return; }
+    if (!window.DeviceOrientationEvent) { s.problem = '這個瀏覽器不支援方向感測，請改用 Chrome'; return; }
+    s.asking = true;
+    try {
+      // 需要詢問授權的瀏覽器：一定要在按下按鈕的當下立刻呼叫
+      if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+        const answer = await DeviceOrientationEvent.requestPermission();
+        if (answer !== 'granted') { s.problem = '你拒絕了感測授權。請到瀏覽器的網站設定允許後重新整理'; return; }
+      }
+      if (!s.listening) addEventListener('deviceorientation', onOrientation);
+      s.listening = true;
+      s.enabledAt = performance.now();
+      s.problem = '';
+    } catch (err) {
+      s.problem = `無法啟用感測：${err.message}`;
+      return;
+    } finally { s.asking = false; }
+    // 全螢幕並鎖定橫向，避免轉方向盤時畫面跟著旋轉（不支援就略過）
+    try {
+      await document.documentElement.requestFullscreen();
+      await screen.orientation.lock('landscape');
+    } catch {}
+    try { s.wake = await navigator.wakeLock.request('screen'); } catch {}
+  }
+
+  $('enable').addEventListener('click', enable);
+  $('calibrate').addEventListener('click', () => {
+    if (!sensorLive() || s.angle === null || !landscape()) return;
+    s.neutral = s.angle;
+    s.steer = 0;
+    s.fresh = false;
+  });
+  $('invert').addEventListener('click', () => {
+    s.invert = !s.invert;
+    s.steer = 0;
+    $('invert').setAttribute('aria-pressed', s.invert);
+    $('invert').textContent = `左右反向：${s.invert ? '開' : '關'}`;
+  });
+  $('reconnect').addEventListener('click', connect);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { invalidate('手機切到背景了'); return; }
+    s.at = -Infinity;                                  // 舊讀數作廢
+    if (s.listening) { s.enabledAt = performance.now(); navigator.wakeLock?.request('screen').then(w => s.wake = w, () => {}); }
+    if (!s.conn || !s.conn.open) connect();
+  });
+  addEventListener('pagehide', () => invalidate('手機離開了控制頁面'));
+  screen.orientation?.addEventListener('change', () => invalidate('手機畫面方向改變，請重新校準'));
+
+  // 每 50 ms（每秒最多 20 次）送出「有新感測資料」的最新值；沒有新資料就不送
+  setInterval(() => {
+    if (!s.fresh || s.neutral === null || document.hidden || !landscape() || !sensorLive()) return;
+    s.fresh = false;
+    if (!s.conn || !s.conn.open) return;
+    send({ type: 'control', seq: ++s.seq, t: Date.now(), steer: Math.round(s.steer * 1000) / 1000 });
+    s.sent++;
+  }, 50);
+
+  setInterval(() => { s.rate = s.events; s.events = 0; }, 1000);
+
+  setInterval(() => {
+    const now = performance.now();
+    let problem = s.problem;
+    if (s.listening && !sensorLive() && now - s.enabledAt > 2000 && !problem)
+      problem = '沒有收到感測資料：請確認瀏覽器允許「動作感應器」，或晃動一下手機';
+    if (!landscape()) problem = '請轉成橫向（並確認手機沒有鎖定直向）';
+    if (s.neutral !== null && (problem || !sensorLive())) {
+      s.steer = 0;
+      report(false, problem || '手機感測中斷');
+      if (!landscape()) s.neutral = null;
+    } else if (s.neutral === null) {
+      report(false, problem || (s.listening ? '等待手機校準' : '等待手機啟用體感'));
+    }
+
+    $('ph-status').textContent = `${s.conState}${problem ? '｜⚠ ' + problem : ''}`;
+    $('ph-hint').textContent =
+      !s.listening ? '請把手機橫著拿，像握方向盤，然後按 ①' :
+      s.neutral === null ? '握正手機，按 ② 校準' : '遙控中！左右轉動手機';
+    $('enable').disabled = s.asking || (s.listening && sensorLive());
+    $('calibrate').disabled = !(sensorLive() && s.angle !== null && landscape());
+    $('dot').style.left = `calc(${50 + s.steer * 46}% - 11px)`;
+
+    const n = (v, d = 1) => v === null || v === undefined ? '—' : v.toFixed(d);
+    $('ph-diag').textContent =
+      `alpha ${n(s.raw?.alpha)}　beta ${n(s.raw?.beta)}　gamma ${n(s.raw?.gamma)}\n` +
+      `方向盤角度 ${n(s.angle)}°　中立 ${n(s.neutral)}°　相對 ${s.neutral === null || s.angle === null ? '—' : n(wrap(s.neutral - s.angle))}°\n` +
+      `steer ${s.steer.toFixed(2)}　感測 ${s.rate} 次／秒　最後讀數 ${Number.isFinite(s.at) ? Math.round(now - s.at) + ' ms 前' : '無'}\n` +
+      `已送出 ${s.sent} 筆　seq ${s.seq}`;
+  }, 150);
+
+  connect();
+}
+
+// ===== 啟動 =====
+if (isController) {
+  startController();
+} else {
+  for (const m of ['keyboard', 'phone'])
+    $(`mode-${m}`).addEventListener('click', e => { e.currentTarget.blur(); setMode(m); });
+  reset();
+  setState('ready');
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
